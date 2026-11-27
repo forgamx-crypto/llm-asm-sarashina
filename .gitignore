@@ -1,0 +1,23 @@
+# Build outputs and binaries
+*.o
+*.elf
+*.elf64
+*.bin
+*.asmbin
+*.gguf
+*.safetensors
+*.ckpt
+*.iso
+build/
+models/
+data/
+checkpoints/
+runs/
+
+# Python / OS noise
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+*.log
+.DS_Store
