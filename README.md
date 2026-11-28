@@ -3,7 +3,7 @@
 > **English Summary**
 >
 > This repository packages the **Sarashina2.2 (`0.5B` / `1B`)** port of [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) — a bare-metal x86-64 LLM operating system written in 100% pure NASM assembly — together with a localhost-only UTF-8 COM1 serial bridge ([bridge/serial_bridge.py](bridge/serial_bridge.py)).
-> - **Shared 25,284 B kernel** (`asm-llm-os.elf`, binary-identical for 0.5B and 1B; **+506 pure assembly lines** added over upstream commit `48feccbfd57cb669440f31ff64958d95bb8b848e`).
+> - **Shared 26,884 B kernel** (`asm-llm-os.elf`, binary-identical for 0.5B and 1B; transport-independent Spin-then-HLT idle halt added in v1.1.0, dropping idle host CPU from ~100% per vCPU to ~1% with < 1 ms wakeup and zero inference regression).
 > - **Sub-0.5s cold boot** on Proxmox KVM (Intel Core i5-10400, 8 cores assigned): **~22.9 tok/s** decode on Sarashina2.2-0.5B (`< 1s` round-trip, natural Japanese) and **~10 tok/s** on Sarashina2.2-1B (measured with 3 VMs running concurrently).
 > - **Note on display:** The 80x25 VGA text console displays non-ASCII Japanese characters as `?`; use COM1 serial (`qm terminal` or `bridge/serial_bridge.py`) for UTF-8 Japanese I/O.
 > - **License:** Code under MIT License (upstream `llm.asm`, Alexey Fateev); Sarashina2.2 weights under MIT License (SB Intuitions). Prebuilt ISO images are distributed via GitHub Releases (see [release-assets.md](release-assets.md)).
@@ -17,8 +17,8 @@
 - **対応モデル**:
   - `sbintuitions/sarashina2.2-0.5b-instruct-v0.1`（重み `810 MiB` / ISO `822 MiB`）
   - `sbintuitions/sarashina2.2-1b-instruct-v0.1`（重み `1,433 MiB` / ISO `1,444 MiB`）
-- **共通カーネル**: カーネル ELF（`asm-llm-os.elf`）は **`25,284` B** で **0.5B / 1B 完全共通（バイナリ一致）** です。`.asmbin` v3 ヘッダから次元・層数・SentencePiece Unigram トークナイザ・独立 `lm_head`・QK-Norm 有無を動的に読み取るため、1B 版は構成値と重みの差し替えのみで動作します。
-- **移植規模**: 純アセンブリ追加 **506 行**（削除 155 行、純増 +351 行）。`shared/math.asm` および OS 低レイヤ（`boot.asm`, `drivers.asm`, `runtime.asm`, `smp.asm`）は無改変です。
+- **共通カーネル**: カーネル ELF（`asm-llm-os.elf`）は **`26,884` B**（v1.1.0 待機時休止対応、旧 v1.0.0 は `25,284` B）で **0.5B / 1B 完全共通（バイナリ一致）** です。`.asmbin` v3 ヘッダから次元・層数・SentencePiece Unigram トークナイザ・独立 `lm_head`・QK-Norm 有無を動的に読み取るため、1B 版は構成値と重みの差し替えのみで動作します。
+- **待機時休止（v1.1.0）**: 待機中のビジーループをトランスポート非依存な Spin-then-HLT（COM1 IRQ4 / PS/2 IRQ1 / Local APIC 10ms タイマ保険 / AP Fixed IPI）へ置き換え、ホスト CPU 消費を約 100%/vCPU → 約 1% 前後へ削減しました（起床 1 ms 未満、推論中は `IF=0` 維持のため速度劣化なし、`/irqs` コマンドで統計表示可能）。
 
 ---
 
@@ -33,10 +33,9 @@
 | Sarashina2.2-1B（VM 112） | 約10 | 3台同時起動中の計測値 |
 
 その他の確定値：
-- **カーネルサイズ**: `25,284` B（0.5B / 1B 共通、SHA-256 完全一致）
-- **移植の純アセンブリ追加**: `506` 行
-- **Sarashina2.2-0.5B**: 重み `810 MiB`（`849,596,032` B）／ ISO `822 MiB`（`861,548,544` B）
-- **Sarashina2.2-1B**: 重み `1,433 MiB`（`1,502,566,016` B）／ ISO `1,444 MiB`（`1,514,559,488` B）
+- **カーネルサイズ**: `26,884` B（0.5B / 1B 共通、SHA-256 完全一致、v1.1.0）
+- **Sarashina2.2-0.5B**: 重み `810 MiB`（`849,596,032` B）／ ISO `822 MiB`（`861,550,592` B）
+- **Sarashina2.2-1B**: 重み `1,433 MiB`（`1,502,566,016` B）／ ISO `1,444 MiB`（`1,514,561,536` B）
 - **起動時間**: 各 **0.5 秒未満**
 
 変換精度や QEMU TCG での検証ログを含む詳細な記録は [docs/results.md](docs/results.md) を参照してください。
@@ -75,7 +74,7 @@ qm set 111 \
   --balloon 0 \
   --vga std \
   --serial0 socket \
-  --ide2 local:iso/asm-llm-os-sarashina.iso,media=cdrom \
+  --ide2 local:iso/asm-llm-os-sarashina-0.5b-idle.iso,media=cdrom \
   --boot order=ide2
 
 qm start 111
@@ -92,7 +91,7 @@ qm terminal 111
 
 ### 2. シリアル中継（`bridge/serial_bridge.py`）の役割と使い方
 
-ベアメタル OS 本体（`25,284` B）にはネットワーク機能も HTTP/API サーバも持たせていません。代わりに、OS の外側に **Python 3 標準ライブラリのみ**で動く軽量なシリアル中継プログラム [bridge/serial_bridge.py](bridge/serial_bridge.py) を用意しています。
+ベアメタル OS 本体（`26,884` B）にはネットワーク機能も HTTP/API サーバも持たせていません。代わりに、OS の外側に **Python 3 標準ライブラリのみ**で動く軽量なシリアル中継プログラム [bridge/serial_bridge.py](bridge/serial_bridge.py) を用意しています。
 
 **主な役割と仕組み:**
 - VM の COM1 シリアル（`--serial unix:/var/run/qemu-server/111.serial0` または `--serial tcp:127.0.0.1:13501`）へ接続し、`asm-llm> ` プロンプトに同期。

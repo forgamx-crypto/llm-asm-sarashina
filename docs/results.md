@@ -83,3 +83,20 @@
 - **シリアル行長上限**: OS 側 `LINE_BUF_SIZE = 1024` のため、1 行あたり UTF-8 で **1,023 バイト**まで（`serial_bridge.py` でも超過入力を拒否）。
 - **メモリ空間上限**: ブートローダおよび恒等ページマッピングは `0..4 GiB`（利用可能物理上限 `0xF0000000` = `3.75 GiB`）を前提としている。
 - **未実装オプション・最適化余地**: モデル推奨パラメータの `repetition_penalty=1.05` は未実装（greedy および `temp`/`topp` サンプリングに対応）。また `dim=1280` / `hidden=4480` の行ストライドは 64B 非倍数であり、`vmovdqu` により正確性は保たれるものの行末パディングによる帯域最適化の余地がある。
+
+---
+
+## 6. v1.1.0 待機時休止（Spin-then-HLT）の移植と実機検証（2026-11-28）
+
+`02-baremetal-os/` の 5 ファイル（`boot.asm`, `drivers.asm`, `kernel.asm`, `os_constants.inc`, `smp.asm`）および `scripts/mkiso.sh` にトランスポート非依存な待機時休止（段階 1：Spin-then-HLT）を実装した。
+
+- **共通カーネル ELF**: `26,884` B（0.5B / 1B 完全共通、`cc7f0164c713e44cd3221489f8168096eff457253e3c4203f2e019d911484b3e`）
+- **構成要素**:
+  - IDT を 32 → 256 エントリへ拡張し、8259A PIC を `0x20..0x2F` へリマップ（IRQ7 / IRQ15 / LAPIC spurious ガード付き）
+  - `console_readline` にて COM1 UART (IRQ4) / PS/2 キーボード (IRQ1) / Local APIC 10 ms ワンショットタイマ保険によるレースフリーな `sti; hlt` 待機
+  - SMP AP ワーカーの Dekker フェンス付き Spin-then-HLT と Fixed IPI (`0x40`) 起床、`threads=N` 時の余剰 AP 永久 HLT 待機
+  - 推論中は `IF=0` および全割り込み・タイマ停止を維持（推論スループット劣化ゼロ）
+  - ブートバナーへの `Idle  :` 行および `/irqs` 診断コマンドの追加
+- **待機時ホスト CPU 実測**:
+  - QEMU 8.2.2 TCG（4 vCPU）: ベース `333.29%` → 0.5B `1.00%` / 1B `0.33%`（起床 `0.4〜0.9 ms`）
+  - Proxmox KVM 実機（VM 111 / VM 112, 8 コア割り当て）: 待機時ホスト CPU **`0.0%〜1.0%`**、日本語質疑・`/bench`（0.5B decode `46.40 tok/s` / 1B decode `25.20 tok/s`）とも正常動作を確認

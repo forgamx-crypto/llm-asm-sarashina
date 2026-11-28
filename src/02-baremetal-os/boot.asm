@@ -20,10 +20,23 @@ extern kernel_main
 extern serial_putc
 extern console_write_cstr
 extern write_hex64_raw
+extern g_smp_apic_base
 
 global _start
 global enable_avx_fpu
 global idt_load
+global idt_set_gate
+global pic_init
+global pic_unmask_irq
+global pic_mask_irq
+global irq_com1_stub
+global irq_ps2_stub
+global irq_apic_timer_stub
+global irq_ap_wake_stub
+global g_irq_com1_cnt
+global g_irq_ps2_cnt
+global g_irq_timer_cnt
+global g_irq_ipi_cnt
 global gdt64_ptr
 global idt64_ptr
 global pml4_table
@@ -167,8 +180,10 @@ long_mode_start:
     push    0
     popfq
 
-    ; Build & load minimal 32-entry exception IDT (catches any CPU fault cleanly)
+    ; Build & load 256-entry IDT (exceptions 0..31 + PIC/APIC IRQ/IPI/spurious stubs)
+    ; and immediately remap/mask 8259A PIC to 0x20..0x2F so no IRQ collides with #DF/#GP.
     call    idt_setup_and_load
+    call    pic_init
 
     ; Check CPUID for XSAVE + AVX + FMA + AVX2
     call    check_cpu_features
@@ -246,35 +261,288 @@ enable_avx_fpu:
     ret
 
 ; ----------------------------------------------------------------------------
-; Minimal 64-bit Exception IDT (vectors 0..31) for clean fault diagnostics
+; 64-bit Full 256-Entry IDT (vectors 0..31 exceptions, 32..47 PIC, 48..255 APIC)
 ; ----------------------------------------------------------------------------
+; void idt_set_gate(uint32 vec in edi, void *handler in rsi)
+idt_set_gate:
+    and     edi, 0xFF
+    shl     edi, 4                      ; vec * 16
+    lea     rdx, [rel idt64]
+    add     rdx, rdi
+    mov     rax, rsi
+    mov     [rdx + 0], ax               ; offset 15..0
+    mov     word [rdx + 2], 0x08        ; 64-bit code selector
+    mov     byte [rdx + 4], 0           ; IST = 0
+    mov     byte [rdx + 5], 0x8E        ; Present | DPL=0 | Interrupt Gate
+    shr     rax, 16
+    mov     [rdx + 6], ax               ; offset 31..16
+    shr     rax, 16
+    mov     [rdx + 8], eax              ; offset 63..32
+    mov     dword [rdx + 12], 0         ; reserved
+    ret
+
 idt_setup_and_load:
-    lea     rdi, [rel idt64]
-    lea     rsi, [rel isr_stub_table]
-    xor     ecx, ecx
-.fill:
-    cmp     ecx, 32
-    jae     .load
-    mov     rax, [rsi + rcx*8]          ; handler address
-    mov     [rdi + 0], ax               ; offset 15..0
-    mov     word [rdi + 2], 0x08        ; 64-bit code selector
-    mov     byte [rdi + 4], 0           ; IST = 0
-    mov     byte [rdi + 5], 0x8E        ; Present | DPL=0 | Interrupt Gate
-    shr     rax, 16
-    mov     [rdi + 6], ax               ; offset 31..16
-    shr     rax, 16
-    mov     [rdi + 8], eax              ; offset 63..32
-    mov     dword [rdi + 12], 0         ; reserved
-    add     rdi, 16
-    inc     ecx
-    jmp     .fill
+    push    rbx
+    push    r12
+
+    ; 1. Install CPU exception stubs (vectors 0..31)
+    lea     r12, [rel isr_stub_table]
+    xor     ebx, ebx
+.fill_exc:
+    cmp     ebx, 32
+    jae     .fill_pic
+    mov     edi, ebx
+    mov     rsi, [r12 + rbx*8]
+    call    idt_set_gate
+    inc     ebx
+    jmp     .fill_exc
+
+    ; 2. Install safe default PIC IRQ stubs (vectors 0x20..0x2F)
+.fill_pic:
+    cmp     ebx, 48
+    jae     .fill_hi
+    mov     edi, ebx
+    cmp     ebx, IRQ_VEC_BASE + 7       ; IRQ7 spurious guard
+    je      .use_sp7
+    cmp     ebx, IRQ_VEC_BASE + 15      ; IRQ15 spurious guard
+    je      .use_sp15
+    cmp     ebx, IRQ_VEC_BASE + 8
+    jae     .use_slave
+    lea     rsi, [rel irq_pic_master_stub]
+    jmp     .set_pic
+.use_slave:
+    lea     rsi, [rel irq_pic_slave_stub]
+    jmp     .set_pic
+.use_sp7:
+    lea     rsi, [rel irq_pic_spurious7_stub]
+    jmp     .set_pic
+.use_sp15:
+    lea     rsi, [rel irq_pic_spurious15_stub]
+.set_pic:
+    call    idt_set_gate
+    inc     ebx
+    jmp     .fill_pic
+
+    ; 3. Install safe default ignore/spurious stub for vectors 0x30..0xFF
+.fill_hi:
+    cmp     ebx, 256
+    jae     .install_known
+    mov     edi, ebx
+    lea     rsi, [rel irq_apic_spurious_stub]
+    call    idt_set_gate
+    inc     ebx
+    jmp     .fill_hi
+
+.install_known:
+    ; Install static IRQ / Timer / IPI vectors before SMP APs boot
+    mov     edi, VEC_IRQ_PS2
+    lea     rsi, [rel irq_ps2_stub]
+    call    idt_set_gate
+
+    mov     edi, VEC_IRQ_COM1
+    lea     rsi, [rel irq_com1_stub]
+    call    idt_set_gate
+
+    mov     edi, VEC_APIC_TIMER
+    lea     rsi, [rel irq_apic_timer_stub]
+    call    idt_set_gate
+
+    mov     edi, VEC_AP_WAKE_IPI
+    lea     rsi, [rel irq_ap_wake_stub]
+    call    idt_set_gate
+
 .load:
     lidt    [rel idt64_ptr]
+    pop     r12
+    pop     rbx
     ret
 
 idt_load:
     lidt    [rel idt64_ptr]
     ret
+
+; ----------------------------------------------------------------------------
+; 8259A Legacy PIC Remap (IRQ0..15 -> 0x20..0x2F) & IMR Mask Control
+; ----------------------------------------------------------------------------
+pic_init:
+    mov     al, 0x11                    ; ICW1: init + ICW4 required
+    out     PIC1_CMD, al
+    out     0x80, al
+    out     PIC2_CMD, al
+    out     0x80, al
+
+    mov     al, IRQ_VEC_BASE            ; ICW2: Master offset = 0x20
+    out     PIC1_DATA, al
+    out     0x80, al
+    mov     al, IRQ_VEC_BASE + 8        ; ICW2: Slave offset  = 0x28
+    out     PIC2_DATA, al
+    out     0x80, al
+
+    mov     al, 0x04                    ; ICW3: Master has Slave on IRQ2
+    out     PIC1_DATA, al
+    out     0x80, al
+    mov     al, 0x02                    ; ICW3: Slave cascade identity = 2
+    out     PIC2_DATA, al
+    out     0x80, al
+
+    mov     al, 0x01                    ; ICW4: 8086/88 mode
+    out     PIC1_DATA, al
+    out     0x80, al
+    out     PIC2_DATA, al
+    out     0x80, al
+
+    ; Mask all IRQs initially (IMR = 0xFF on both PICs)
+    mov     al, 0xFF
+    out     PIC1_DATA, al
+    out     PIC2_DATA, al
+    ret
+
+; void pic_unmask_irq(uint32 irq in edi)
+pic_unmask_irq:
+    cmp     edi, 16
+    jae     .done
+    cmp     edi, 8
+    jae     .slave
+    mov     ecx, edi
+    mov     dl, 1
+    shl     dl, cl
+    not     dl
+    in      al, PIC1_DATA
+    and     al, dl
+    out     PIC1_DATA, al
+    ret
+.slave:
+    ; Also unmask cascade IRQ2 on Master PIC
+    in      al, PIC1_DATA
+    and     al, ~(1 << 2)
+    out     PIC1_DATA, al
+    lea     ecx, [edi - 8]
+    mov     dl, 1
+    shl     dl, cl
+    not     dl
+    in      al, PIC2_DATA
+    and     al, dl
+    out     PIC2_DATA, al
+.done:
+    ret
+
+; void pic_mask_irq(uint32 irq in edi)
+pic_mask_irq:
+    cmp     edi, 16
+    jae     .done
+    cmp     edi, 8
+    jae     .slave
+    mov     ecx, edi
+    mov     dl, 1
+    shl     dl, cl
+    in      al, PIC1_DATA
+    or      al, dl
+    out     PIC1_DATA, al
+    ret
+.slave:
+    lea     ecx, [edi - 8]
+    mov     dl, 1
+    shl     dl, cl
+    in      al, PIC2_DATA
+    or      al, dl
+    out     PIC2_DATA, al
+.done:
+    ret
+
+; ----------------------------------------------------------------------------
+; Minimal Register-Safe IRQ / IPI / Timer / Spurious Stubs (ZERO SSE/AVX use)
+; ----------------------------------------------------------------------------
+; COM1 UART IRQ4: disarm IER (leaving FIFO bytes intact for polling), send Master EOI
+irq_com1_stub:
+    push    rax
+    push    rdx
+    mov     dx, COM1_IER
+    xor     al, al
+    out     dx, al
+    inc     qword [rel g_irq_com1_cnt]
+    mov     al, PIC_EOI
+    out     PIC1_CMD, al
+    pop     rdx
+    pop     rax
+    iretq
+
+; PS/2 Keyboard IRQ1: wake from HLT (polling reads port 0x60 immediately), send Master EOI
+irq_ps2_stub:
+    push    rax
+    inc     qword [rel g_irq_ps2_cnt]
+    mov     al, PIC_EOI
+    out     PIC1_CMD, al
+    pop     rax
+    iretq
+
+; Local APIC Timer Fallback (0x30): acknowledge via LAPIC EOI
+irq_apic_timer_stub:
+    push    rax
+    mov     rax, [rel g_smp_apic_base]
+    mov     dword [rax + APIC_REG_EOI], 0
+    inc     qword [rel g_irq_timer_cnt]
+    pop     rax
+    iretq
+
+; AP Worker Wakeup Fixed IPI (0x40): acknowledge via LAPIC EOI
+irq_ap_wake_stub:
+    push    rax
+    mov     rax, [rel g_smp_apic_base]
+    mov     dword [rax + APIC_REG_EOI], 0
+    lock inc qword [rel g_irq_ipi_cnt]
+    pop     rax
+    iretq
+
+; Default Master PIC IRQ stub
+irq_pic_master_stub:
+    push    rax
+    mov     al, PIC_EOI
+    out     PIC1_CMD, al
+    pop     rax
+    iretq
+
+; Default Slave PIC IRQ stub
+irq_pic_slave_stub:
+    push    rax
+    mov     al, PIC_EOI
+    out     PIC2_CMD, al
+    out     PIC1_CMD, al
+    pop     rax
+    iretq
+
+; Master PIC Spurious IRQ7 guard (no EOI if ISR bit 7 == 0)
+irq_pic_spurious7_stub:
+    push    rax
+    mov     al, 0x0B
+    out     PIC1_CMD, al
+    in      al, PIC1_CMD
+    test    al, 0x80
+    jz      .done
+    mov     al, PIC_EOI
+    out     PIC1_CMD, al
+.done:
+    pop     rax
+    iretq
+
+; Slave PIC Spurious IRQ15 guard (Master EOI only if Slave ISR bit 7 == 0)
+irq_pic_spurious15_stub:
+    push    rax
+    mov     al, 0x0B
+    out     PIC2_CMD, al
+    in      al, PIC2_CMD
+    test    al, 0x80
+    jz      .master_only
+    mov     al, PIC_EOI
+    out     PIC2_CMD, al
+.master_only:
+    mov     al, PIC_EOI
+    out     PIC1_CMD, al
+    pop     rax
+    iretq
+
+; Local APIC Spurious / Unhandled vector (0xFF): NO EOI per Intel SDM
+irq_apic_spurious_stub:
+    iretq
 
 ; Common CPU exception reporter (prints vector + RIP + error code to COM1 & halts)
 isr_common:
@@ -370,7 +638,7 @@ gdt64_ptr:
 
 align 8
 idt64_ptr:
-    dw 32 * 16 - 1
+    dw 256 * 16 - 1
     dq idt64
 
 align 8
@@ -399,7 +667,7 @@ pdpt_table:     resb 4096
 pd_tables:      resb 4 * 4096           ; 4 x 512 x 2 MiB = 4 GiB identity map
 
 alignb 16
-idt64:          resb 32 * 16
+idt64:          resb 256 * 16
 
 alignb 16
 bsp_stack:      resb BSP_STACK_SIZE
@@ -407,6 +675,10 @@ bsp_stack_top:
 
 alignb 8
 g_boot_tsc:     resq 1
+g_irq_com1_cnt: resq 1
+g_irq_ps2_cnt:  resq 1
+g_irq_timer_cnt: resq 1
+g_irq_ipi_cnt:  resq 1
 g_mb_magic:     resd 1
 g_mb_info:      resd 1
 g_has_avx2_fma: resd 1

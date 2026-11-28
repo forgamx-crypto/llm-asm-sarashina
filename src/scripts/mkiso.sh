@@ -33,6 +33,12 @@ ISO_ROOT="$WORK_DIR/iso"
 mkdir -p "$ISO_ROOT/boot/grub"
 cp "$KERNEL_ELF" "$ISO_ROOT/boot/asm-llm-os.elf"
 
+MENU_MODEL="Sarashina2.2"
+case "$(basename "$MODEL_BIN")" in
+    *1b*|*1B*)     MENU_MODEL="Sarashina2.2-1B" ;;
+    *0.5b*|*0.5B*) MENU_MODEL="Sarashina2.2-0.5B" ;;
+esac
+
 # Note: quote cmdline carefully for GRUB2 multiboot command
 cat > "$ISO_ROOT/boot/grub/grub.cfg" <<EOF
 serial --unit=0 --speed=115200 --word=8 --parity=no --stop=1
@@ -41,7 +47,7 @@ terminal_output console serial
 set timeout=0
 set default=0
 
-menuentry "asm-llm OS v2.0 (Bare-Metal Qwen3-0.6B in Pure x86-64 Assembly)" {
+menuentry "asm-llm OS v2.1 (Bare-Metal ${MENU_MODEL} in Pure x86-64 Assembly)" {
     multiboot /boot/asm-llm-os.elf ${CMDLINE}
     module /boot/model.asmbin
     boot

@@ -2,7 +2,7 @@
 
 このディレクトリ（`src/`）は [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) に Sarashina2.2 対応（`.asmbin` v3、SentencePiece Unigram トークナイザ、独立 `lm_head`、オプション QK-Norm、32B テール AVX2 対応）を組み込んだソースツリーです。
 
-ベアメタル OS カーネル（`build/asm-llm-os.elf`、`25,284` B）は **0.5B と 1B で共通**です。
+ベアメタル OS カーネル（`build/asm-llm-os.elf`、`26,884` B）は **0.5B と 1B で共通**です。
 
 ---
 
@@ -24,7 +24,7 @@ make os FAST_Q8=1
 make os-check
 ```
 
-成功すると `build/asm-llm-os.elf`（`25,284` B、ELF 32-bit Multiboot 1）が生成されます。
+成功すると `build/asm-llm-os.elf`（`26,884` B、ELF 32-bit Multiboot 1）が生成されます。
 
 ---
 
@@ -88,7 +88,7 @@ bash scripts/mkiso.sh \
   build/asm-llm-os-sarashina-1b.iso
 ```
 
-*(補足: `scripts/mkiso.sh` 内の GRUB メニュー表記は既定で upstream 文字列になっているため、必要に応じて `menuentry` 行の表示名を変更してください。動作自体には影響しません。)*
+*(補足: `scripts/mkiso.sh` は入力の `.asmbin` ファイル名から `Sarashina2.2-0.5B` / `Sarashina2.2-1B` を判別し、`grub.cfg` の `menuentry` 表記を自動で設定します。)*
 
 ---
 

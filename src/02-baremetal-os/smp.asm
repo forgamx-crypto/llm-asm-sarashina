@@ -40,6 +40,7 @@ global tp_gqa_attn
 global g_smp_total_cpus
 global g_smp_online_cpus
 global g_smp_apic_base
+global g_ap_hlt_cnt
 
 ; ----------------------------------------------------------------------------
 ; uint64 smp_init(uint64 max_threads in rdi; 0 = use all detected CPUs)
@@ -63,6 +64,9 @@ smp_init:
     mov     qword [rel tp_n_threads], 1
     mov     dword [rel tp_gen], 0
     mov     dword [rel tp_stop], 0
+    mov     dword [rel tp_waiters], 0
+    mov     dword [rel smp_ready], 0
+    mov     qword [rel g_ap_hlt_cnt], 0
     mov     dword [rel smp_next_tid], 1
     mov     dword [rel g_smp_online_cpus], 1
     mov     dword [rel g_smp_total_cpus], 1
@@ -90,10 +94,11 @@ smp_init:
     mov     [rel g_smp_apic_base], rax
     mov     r13, rax                    ; r13 = apic_base
 
-    ; Software-enable Local APIC (SVR bit 8 = 0x100, spurious vector 0xFF)
+    ; Software-enable Local APIC (SVR bit 8 = 0x100, spurious vector 0xFF) & clear TPR
     mov     eax, [r13 + APIC_REG_SVR]
     or      eax, 0x1FF
     mov     [r13 + APIC_REG_SVR], eax
+    mov     dword [r13 + APIC_REG_TPR], 0
 
     ; Read BSP Local APIC ID
     mov     eax, [r13 + APIC_REG_ID]
@@ -244,6 +249,7 @@ smp_init:
     mov     rax, OS_MAX_CPUS
 .store_tp_cnt:
     mov     [rel tp_n_threads], rax
+    mov     dword [rel smp_ready], 1
 
 .done:
     mov     rax, [rel tp_n_threads]
@@ -535,22 +541,56 @@ ap_entry64:
     ; Enable SSE / AVX / AVX2 / FMA / MXCSR identically to BSP!
     call    enable_avx_fpu
 
+    ; Enable this AP's own Local APIC SVR + clear TPR so Fixed IPIs wake HLT cleanly
+    mov     rdx, [rel g_smp_apic_base]
+    mov     eax, [rdx + APIC_REG_SVR]
+    or      eax, 0x1FF
+    mov     [rdx + APIC_REG_SVR], eax
+    mov     dword [rdx + APIC_REG_TPR], 0
+
     ; Record own APIC ID in ap_started[] and announce online
-    mov     rax, [rel g_smp_apic_base]
-    mov     eax, [rax + APIC_REG_ID]
+    mov     eax, [rdx + APIC_REG_ID]
     shr     eax, 24
     lea     rcx, [rel ap_started]
     mov     byte [rcx + rax], 1
     lock inc dword [rel g_smp_online_cpus]
 
-    ; Enter lock-free spin-barrier matmul worker loop (identical math to Phase 1!)
+    ; Enter Spin-then-HLT worker loop (zero IPI during active inference, ~0% CPU when idle!)
     xor     r13d, r13d                  ; my_gen = 0
 .worker_wait:
+    ; Retire surplus APs permanently once smp_init has finalized tp_n_threads
+    cmp     dword [rel smp_ready], 0
+    je      .do_spin
+    cmp     r12, [rel tp_n_threads]
+    jae     .ap_halt
+
+.do_spin:
+    mov     ecx, AP_SPIN_LIMIT
+.spin_lp:
     mov     eax, [rel tp_gen]
     cmp     eax, r13d
     jne     .got_job
     pause
+    dec     ecx
+    jnz     .spin_lp
+
+    ; Dekker fence (IF=0): advertise waiter before re-checking tp_gen, then atomic STI;HLT;CLI
+    lock inc dword [rel tp_waiters]
+    mov     eax, [rel tp_gen]
+    cmp     eax, r13d
+    jne     .unwait_got_job
+
+    lock inc qword [rel g_ap_hlt_cnt]
+    sti
+    hlt
+    cli
+
+    lock dec dword [rel tp_waiters]
     jmp     .worker_wait
+
+.unwait_got_job:
+    lock dec dword [rel tp_waiters]
+    jmp     .got_job
 
 .got_job:
     cmp     dword [rel tp_stop], 0
@@ -643,6 +683,27 @@ ap_entry64:
     jmp     .ap_halt
 
 ; ----------------------------------------------------------------------------
+; Internal: send All-Excluding-Self Fixed IPI (VEC_AP_WAKE_IPI) to wake HLT APs
+; Clobbers only rax, edx.
+; ----------------------------------------------------------------------------
+smp_wake_aps_ipi:
+    mov     rax, [rel g_smp_apic_base]
+    test    rax, rax
+    jz      .done
+    mov     dword [rax + APIC_REG_ESR], 0
+    mov     dword [rax + APIC_REG_ICR_HI], 0
+    mov     dword [rax + APIC_REG_ICR_LO], 0x000C4000 | VEC_AP_WAKE_IPI
+    mov     edx, 100000
+.wait:
+    test    dword [rax + APIC_REG_ICR_LO], (1 << 12)
+    jz      .done
+    pause
+    dec     edx
+    jnz     .wait
+.done:
+    ret
+
+; ----------------------------------------------------------------------------
 ; void tp_shutdown(void) — halts all AP workers cleanly
 ; ----------------------------------------------------------------------------
 tp_shutdown:
@@ -650,6 +711,7 @@ tp_shutdown:
     jle     .ret
     mov     dword [rel tp_stop], 1
     lock inc dword [rel tp_gen]
+    call    smp_wake_aps_ipi
 .ret:
     ret
 
@@ -695,6 +757,11 @@ tp_matmul_q8_0:
     inc     r12d                        ; r12d = new_gen
 
 .run_bsp_slice:
+    ; Wake any APs currently sleeping in HLT (Dekker pair with AP's lock inc tp_waiters)
+    cmp     dword [rel tp_waiters], 0
+    je      .no_wake_ipi
+    call    smp_wake_aps_ipi
+.no_wake_ipi:
     ; Run BSP's own slice (tid = 0)
     mov     rax, [rel tp_M]
 %if FAST_Q8
@@ -890,7 +957,10 @@ section .bss
 alignb 64
 tp_gen:            resd 1
 tp_stop:           resd 1
+tp_waiters:        resd 1
+smp_ready:         resd 1
 tp_n_threads:      resq 1
+g_ap_hlt_cnt:      resq 1
 tp_W:              resq 1
 tp_x:              resq 1
 tp_out:            resq 1

@@ -34,6 +34,13 @@ extern console_write_cstr
 extern console_readline
 extern timer_init
 extern timer_ns
+extern irq_idle_init
+extern g_bsp_hlt_cnt
+extern g_ap_hlt_cnt
+extern g_irq_com1_cnt
+extern g_irq_ps2_cnt
+extern g_irq_timer_cnt
+extern g_irq_ipi_cnt
 extern qemu_shutdown
 
 extern mem_init
@@ -164,6 +171,9 @@ kernel_main:
     mov     rdi, [rel opt_req_threads]
     call    smp_init
     mov     [rel g_active_cores], rax
+
+    ; 4b. Initialize Idle-HLT IRQ infrastructure (PIC IRQs + LAPIC 10 ms fallback timer)
+    call    irq_idle_init
 
     ; 5. Bind Qwen3-0.6B model zero-copy & allocate KV-cache / scratch arena
     mov     rdi, r13                    ; mod_start
@@ -368,6 +378,12 @@ kernel_main:
 
 .chk_help:
     mov     rdi, r12
+    lea     rsi, [rel cmd_irqs]
+    call    str_eq
+    test    eax, eax
+    jnz     .do_irqs
+
+    mov     rdi, r12
     lea     rsi, [rel cmd_help]
     call    str_eq
     test    eax, eax
@@ -377,6 +393,10 @@ kernel_main:
     mov     edi, 1
     lea     rsi, [rel msg_repl_help]
     call    write_cstr
+    jmp     .repl_loop
+
+.do_irqs:
+    call    print_idle_stats
     jmp     .repl_loop
 
 .run_user_prompt:
@@ -966,6 +986,18 @@ print_boot_banner:
     lea     rsi, [rel msg_close_nl]
     call    write_cstr
 
+    ; Idle-HLT status line
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel ban_idle]
+    call    write_cstr
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel ban_idle_val]
+    call    write_cstr
+
     mov     dil, VGA_ATTR_CYAN
     call    vga_set_color
     mov     edi, 1
@@ -1306,6 +1338,51 @@ parse_cmdline:
     pop     rbx
     ret
 
+; void print_idle_stats(void) — /irqs diagnostic readout for QEMU/host verification
+print_idle_stats:
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_idle_s0]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_bsp_hlt_cnt]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_idle_s1]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_ap_hlt_cnt]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_idle_s2]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_irq_com1_cnt]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_idle_s3]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_irq_ps2_cnt]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_idle_s4]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_irq_timer_cnt]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_idle_s5]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_irq_ipi_cnt]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+    ret
+
 ; ============================================================================
 ; Read-Only Strings & Constants
 ; ============================================================================
@@ -1330,9 +1407,11 @@ ban_sarashina_1b:  db "Sarashina2.2-1B Q8_0 (", 0
 ban_mod_at:     db " MiB @ 0x", 0
 ban_mod_sep:    db ", ", 0
 ban_mod_ctx:    db "L, ctx=", 0
+ban_idle:       db "  Idle  : ", 0
+ban_idle_val:   db "spin-then-HLT (IRQ4/IRQ1, LAPIC 10ms, AP IPI)", 10, 0
 
 msg_prompt_lbl: db "Prompt: ", 0
-msg_repl_help:  db "Interactive Bare-Metal Chat (/clear, /bench, /halt, /help)", 10, 0
+msg_repl_help:  db "Interactive Bare-Metal Chat (/clear, /bench, /irqs, /halt, /help)", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
 msg_ctx_full:   db "[chat] context full, resetting KV-cache", 10, 0
@@ -1369,7 +1448,14 @@ cmd_reset:      db "/reset", 0
 cmd_think:      db "/think", 0
 cmd_nothink:    db "/nothink", 0
 cmd_bench:      db "/bench", 0
+cmd_irqs:       db "/irqs", 0
 cmd_help:       db "/help", 0
+msg_idle_s0:    db "[asm-llm-os] idle  : bsp_hlt=", 0
+msg_idle_s1:    db " ap_hlt=", 0
+msg_idle_s2:    db " com1=", 0
+msg_idle_s3:    db " ps2=", 0
+msg_idle_s4:    db " timer=", 0
+msg_idle_s5:    db " ipi=", 0
 
 key_prompt:       db "prompt", 0
 key_max_tokens:   db "max_tokens", 0

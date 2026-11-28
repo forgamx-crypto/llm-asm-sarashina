@@ -30,11 +30,16 @@ global ps2_try_getc
 global pit_delay_us
 global timer_init
 global timer_ns
+global irq_idle_init
 global qemu_shutdown
 global g_tsc_hz
 global g_tsc_mhz
+global g_bsp_hlt_cnt
+global g_lapic_10ms_ticks
 
 extern g_boot_tsc
+extern g_smp_apic_base
+extern pic_unmask_irq
 
 ; ============================================================================
 ; 1. COM1 Serial Driver (0x3F8, 115200 8N1)
@@ -60,11 +65,11 @@ serial_init:
     out     dx, al
 
     mov     dx, COM1_FCR
-    mov     al, 0xC7                    ; Enable FIFO, clear TX/RX, 14-byte thresh
+    mov     al, 0x07                    ; Enable 16B FIFO, clear TX/RX, 1-byte IRQ thresh
     out     dx, al
 
     mov     dx, COM1_MCR
-    mov     al, 0x03                    ; DTR + RTS
+    mov     al, 0x0B                    ; DTR + RTS + OUT2 (enable IRQ4 gate)
     out     dx, al
     ret
 
@@ -482,9 +487,11 @@ console_readline:
     push    rbx
     push    r12
     push    r13
+    push    r14
     mov     r12, rdi                    ; buf
     lea     r13, [rsi - 1]              ; max chars (leave room for NUL)
     xor     ebx, ebx                    ; len = 0
+    mov     r14d, BSP_SPIN_LIMIT        ; short active spin window before HLT
 
 .poll:
     call    serial_try_getc
@@ -493,10 +500,17 @@ console_readline:
     call    ps2_try_getc
     cmp     eax, -1
     jne     .got_char
+    test    r14d, r14d
+    jz      .do_hlt
+    dec     r14d
     pause
+    jmp     .poll
+.do_hlt:
+    call    bsp_idle_hlt
     jmp     .poll
 
 .got_char:
+    mov     r14d, BSP_SPIN_LIMIT        ; stay awake in short spin window for burst chars
     ; Ignore trailing '\n' right after '\r'
     cmp     eax, 10
     jne     .not_lf_after_cr
@@ -552,6 +566,7 @@ console_readline:
     mov     edi, 10
     call    console_putc
     mov     rax, rbx
+    pop     r14
     pop     r13
     pop     r12
     pop     rbx
@@ -560,6 +575,7 @@ console_readline:
 .got_eof:
     mov     byte [r12 + rbx], 0
     mov     rax, -1
+    pop     r14
     pop     r13
     pop     r12
     pop     rbx
@@ -691,6 +707,189 @@ timer_ns:
     ret
 
 ; ============================================================================
+; 4b. Idle-HLT Interrupt Controller, LAPIC 10 ms Fallback Timer & BSP HLT
+; ============================================================================
+
+; void irq_idle_init(void)
+; Called after smp_init (so g_smp_apic_base & SVR are ready):
+;   1. Calibrates BSP Local APIC one-shot timer for 10 ms fallback wakeup
+;   2. Clears COM1 stale status & ensures i8042 PS/2 IRQ1 is enabled
+;   3. Unmasks PIC IRQ1 (PS/2 Keyboard) and IRQ4 (COM1 UART)
+irq_idle_init:
+    push    rbx
+    push    r12
+
+    mov     dword [rel g_irq_ready], 0
+    mov     qword [rel g_bsp_hlt_cnt], 0
+    mov     dword [rel g_lapic_10ms_ticks], 0
+
+    ; 1. Calibrate Local APIC Timer over 10 ms (11,932 PIT Ch2 ticks)
+    mov     r12, [rel g_smp_apic_base]
+    test    r12, r12
+    jz      .skip_lapic_timer
+
+    mov     dword [r12 + APIC_REG_TIMER_DIV], 0x03 ; divide by 16
+    mov     dword [r12 + APIC_REG_LVT_TIMER], (1 << 16) | VEC_APIC_TIMER ; masked, one-shot
+    mov     dword [r12 + APIC_REG_TIMER_INIT], 0xFFFFFFFF
+
+    mov     edi, 11932                  ; ~10.000 ms on PIT Ch2
+    call    pit_wait_ticks
+
+    mov     eax, [r12 + APIC_REG_TIMER_CURR]
+    mov     dword [r12 + APIC_REG_TIMER_INIT], 0 ; stop timer
+    mov     edx, 0xFFFFFFFF
+    sub     edx, eax                    ; ticks elapsed in 10 ms
+
+    ; Sanity clamp: [1000 .. 0x0FFFFFFF]
+    cmp     edx, 1000
+    jae     .ticks_lo_ok
+    mov     edx, 100000
+.ticks_lo_ok:
+    cmp     edx, 0x0FFFFFFF
+    jbe     .ticks_ok
+    mov     edx, 0x0FFFFFFF
+.ticks_ok:
+    mov     [rel g_lapic_10ms_ticks], edx
+    ; Unmask LVT Timer (one-shot mode, vector VEC_APIC_TIMER; stays idle while INIT=0)
+    mov     dword [r12 + APIC_REG_LVT_TIMER], VEC_APIC_TIMER
+.skip_lapic_timer:
+
+    ; 2. Clear COM1 status latches and keep COM1_IER = 0 until bsp_idle_hlt
+    mov     dx, COM1_IER
+    xor     al, al
+    out     dx, al
+    mov     dx, COM1_LSR
+    in      al, dx
+    mov     dx, COM1_IIR
+    in      al, dx
+    mov     dx, COM1_MSR
+    in      al, dx
+
+    ; 3. Safely ensure i8042 PS/2 Keyboard IRQ1 is enabled in Controller Config Byte
+    mov     ecx, 16
+.ps2_drain:
+    in      al, PS2_STATUS
+    test    al, 0x01
+    jz      .ps2_rd_cfg
+    in      al, PS2_DATA
+    dec     ecx
+    jnz     .ps2_drain
+.ps2_rd_cfg:
+    mov     ecx, 10000
+.ps2_w1:
+    in      al, PS2_STATUS
+    test    al, 0x02
+    jz      .ps2_send20
+    dec     ecx
+    jnz     .ps2_w1
+    jmp     .ps2_done
+.ps2_send20:
+    mov     al, 0x20                    ; Read Controller Configuration Byte
+    out     PS2_STATUS, al
+    mov     ecx, 10000
+.ps2_w2:
+    in      al, PS2_STATUS
+    test    al, 0x01
+    jnz     .ps2_got_cfg
+    dec     ecx
+    jnz     .ps2_w2
+    jmp     .ps2_done
+.ps2_got_cfg:
+    in      al, PS2_DATA
+    cmp     al, 0xFF                    ; No i8042 controller present
+    je      .ps2_done
+    mov     bl, al
+    or      bl, 0x01                    ; Bit 0 = Enable PS/2 Port 1 IRQ1
+    mov     ecx, 10000
+.ps2_w3:
+    in      al, PS2_STATUS
+    test    al, 0x02
+    jz      .ps2_send60
+    dec     ecx
+    jnz     .ps2_w3
+    jmp     .ps2_done
+.ps2_send60:
+    mov     al, 0x60                    ; Write Controller Configuration Byte
+    out     PS2_STATUS, al
+    mov     ecx, 10000
+.ps2_w4:
+    in      al, PS2_STATUS
+    test    al, 0x02
+    jz      .ps2_put_cfg
+    dec     ecx
+    jnz     .ps2_w4
+    jmp     .ps2_done
+.ps2_put_cfg:
+    mov     al, bl
+    out     PS2_DATA, al
+.ps2_done:
+
+    ; 4. Unmask PIC IRQ1 (PS/2 Keyboard) & IRQ4 (COM1 UART)
+    mov     edi, 1
+    call    pic_unmask_irq
+    mov     edi, 4
+    call    pic_unmask_irq
+
+    mov     dword [rel g_irq_ready], 1
+    pop     r12
+    pop     rbx
+    ret
+
+; Internal: bsp_idle_hlt(void)
+; Race-free Spin-then-HLT idle entry for BSP console_readline ONLY.
+; Preserves all callee-saved registers (rbx, rbp, r12..r15) and always returns IF=0.
+bsp_idle_hlt:
+    cli
+    cmp     dword [rel g_irq_ready], 0
+    je      .fallback_pause
+
+    ; 1. Arm COM1 UART Received Data Available (RDA) IRQ4
+    mov     dx, COM1_IER
+    mov     al, 0x01
+    out     dx, al
+
+    ; 2. Race-free re-check of COM1 + PS/2 under CLI
+    mov     dx, COM1_LSR
+    in      al, dx
+    test    al, 0x01
+    jnz     .disarm_ret
+    in      al, PS2_STATUS
+    test    al, 0x01
+    jnz     .disarm_ret
+
+    ; 3. Arm 10 ms Local APIC one-shot timer as lost-wakeup fallback insurance
+    mov     rax, [rel g_smp_apic_base]
+    test    rax, rax
+    jz      .do_sti_hlt
+    mov     edx, [rel g_lapic_10ms_ticks]
+    test    edx, edx
+    jz      .do_sti_hlt
+    mov     [rax + APIC_REG_TIMER_INIT], edx
+
+.do_sti_hlt:
+    inc     qword [rel g_bsp_hlt_cnt]
+    sti
+    hlt
+    cli
+
+    ; 4. Cancel one-shot LAPIC timer immediately upon wakeup
+    mov     rax, [rel g_smp_apic_base]
+    test    rax, rax
+    jz      .disarm_ret
+    mov     dword [rax + APIC_REG_TIMER_INIT], 0
+
+.disarm_ret:
+    ; 5. Disarm COM1 IRQ4 so active polling & inference stay completely IRQ-free
+    mov     dx, COM1_IER
+    xor     al, al
+    out     dx, al
+    ret
+
+.fallback_pause:
+    pause
+    ret
+
+; ============================================================================
 ; 5. Clean QEMU / Bochs / VirtualBox Poweroff
 ; ============================================================================
 qemu_shutdown:
@@ -754,9 +953,12 @@ ps2_tbl_shift:
 ; ============================================================================
 section .bss
 alignb 8
-g_tsc_hz:       resq 1
-g_tsc_mhz:      resq 1
-vga_row:        resd 1
+g_tsc_hz:           resq 1
+g_tsc_mhz:          resq 1
+g_bsp_hlt_cnt:      resq 1
+g_lapic_10ms_ticks: resd 1
+g_irq_ready:        resd 1
+vga_row:            resd 1
 vga_col:        resd 1
 utf8_cp:        resd 1
 utf8_rem:       resd 1

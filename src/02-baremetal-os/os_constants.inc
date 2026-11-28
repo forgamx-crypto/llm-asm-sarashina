@@ -27,10 +27,12 @@
 ; --- Serial COM1 (0x3F8, 115200 8N1) ---
 %define COM1_PORT           0x3F8
 %define COM1_IER            0x3F9
+%define COM1_IIR            0x3FA
 %define COM1_FCR            0x3FA
 %define COM1_LCR            0x3FB
 %define COM1_MCR            0x3FC
 %define COM1_LSR            0x3FD
+%define COM1_MSR            0x3FE
 
 ; --- VGA Text Mode (80x25 @ 0xB8000) ---
 %define VGA_MEM             0x000B8000
@@ -63,10 +65,34 @@
 ; --- Local APIC MMIO ---
 %define APIC_DEFAULT_BASE   0xFEE00000
 %define APIC_REG_ID         0x020
+%define APIC_REG_TPR        0x080
+%define APIC_REG_EOI        0x0B0
 %define APIC_REG_SVR        0x0F0
 %define APIC_REG_ESR        0x280
 %define APIC_REG_ICR_LO     0x300
 %define APIC_REG_ICR_HI     0x310
+%define APIC_REG_LVT_TIMER  0x320
+%define APIC_REG_TIMER_INIT 0x380
+%define APIC_REG_TIMER_CURR 0x390
+%define APIC_REG_TIMER_DIV  0x3E0
+
+; --- 8259A Legacy PIC & Interrupt Vectors ---
+%define PIC1_CMD            0x20
+%define PIC1_DATA           0x21
+%define PIC2_CMD            0xA0
+%define PIC2_DATA           0xA1
+%define PIC_EOI             0x20
+
+%define IRQ_VEC_BASE        0x20            ; Master PIC IRQ0..7 -> 0x20..0x27, Slave 8..15 -> 0x28..0x2F
+%define VEC_IRQ_PS2         0x21            ; IRQ1: PS/2 Keyboard
+%define VEC_IRQ_COM1        0x24            ; IRQ4: COM1 UART
+%define VEC_APIC_TIMER      0x30            ; Local APIC Timer fallback (10 ms one-shot)
+%define VEC_AP_WAKE_IPI     0x40            ; Fixed IPI to wake HLT-sleeping AP workers
+%define VEC_APIC_SPURIOUS   0xFF            ; Local APIC Spurious vector
+
+; --- Spin-then-HLT thresholds ---
+%define BSP_SPIN_LIMIT      4096            ; Short active poll window before BSP HLT
+%define AP_SPIN_LIMIT       200000          ; Short barrier spin window before AP HLT
 
 ; --- SMP AP Trampoline physical addresses (low memory < 1 MiB) ---
 %define TRAMP_BASE          0x00008000
